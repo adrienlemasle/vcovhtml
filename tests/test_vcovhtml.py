@@ -442,6 +442,10 @@ class TestDataAndHtml(unittest.TestCase):
                        "\x01f\x02x.v\x01l\x021",
                   count=1, t="line", page="v_line/m", h="tb.u_x",
                   f="x.v", l=1, s=1),
+            Point(name="\x01t\x02line\x01page\x02v_line/m\x01h\x02tb.u_x.sub"
+                       "\x01f\x02x.v\x01l\x022",
+                  count=1, t="line", page="v_line/m", h="tb.u_x.sub",
+                  f="x.v", l=2, s=1),
             Point(name="\x01t\x02covergroup\x01page\x02v_covergroup/m.cg"
                        "\x01h\x02m.cg.cp.b[0]\x01B\x02b[0]"
                        "\x01s\x021\x01w\x021\x01Gw\x021",
@@ -450,9 +454,11 @@ class TestDataAndHtml(unittest.TestCase):
         ]
         data = build_data(pts, "t")
         rows = {r["name"]: r for r in data["rows"]}
-        # the instance is named u_x, not m: the score still comes from m
+        # the module's instance is u_x (the deepest common node): the score
+        # rolls up to its ancestors but does not repeat on inner blocks
         self.assertEqual(rows["design"]["functional"]["score"], 100.0)
         self.assertEqual(rows["u_x"]["functional"]["score"], 100.0)
+        self.assertIsNone(rows["sub"]["functional"])
         self.assertEqual(rows["u_x"]["covergroups"][0]["hit"], 1)
 
 

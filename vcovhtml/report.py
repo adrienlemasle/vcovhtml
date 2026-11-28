@@ -259,16 +259,42 @@ def build_data(points, source: str, root: str = None) -> dict:
     code_tallies(tree)
     code_tallies_depth(tree)
 
-    # Functional coverage under a node comes from its points' modules: an
-    # instance name says nothing about the module it holds.
+    # Functional coverage belongs to a module instance: the deepest node that
+    # contains all of the module's points.  Its own generate blocks must not
+    # repeat the score; a module with several instances aggregates at their
+    # common parent (the data model has no per-instance covergroup path).
+    node_by_path = {}
+    point_node = {}
+
+    def _index(node):
+        node_by_path[node.full] = node
+        for p in node.points:
+            point_node[id(p)] = node
+        for c in node.children.values():
+            _index(c)
+
+    _index(tree)
+
+    def _lca(nodes):
+        parts = [n.full.split(".") if n.full else [] for n in nodes]
+        common = []
+        for same in zip(*parts):
+            if all(s == same[0] for s in same):
+                common.append(same[0])
+            else:
+                break
+        return node_by_path[".".join(common)]
+
+    attached = {}
+    for row, pts in zip(summary["duRows"], summary["duPoints"]):
+        if row["name"] in by_module and pts:
+            lca = _lca([point_node[id(p)] for p in pts])
+            attached.setdefault(id(lca), set()).add(row["name"])
+
     node_bases = {}
 
     def _collect(node):
-        bases = set()
-        for p in node.points:
-            b = module_base(p.du_name())
-            if b in by_module:
-                bases.add(b)
+        bases = set(attached.get(id(node), ()))
         for c in node.children.values():
             bases |= _collect(c)
         node_bases[id(node)] = bases
