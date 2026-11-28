@@ -7,6 +7,7 @@ dist/
 venv/
 .pytest_cache/
 .ruff_cache/
+.serena/
 
 # Generated reports / coverage data must never be committed
 *.dat
