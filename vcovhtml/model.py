@@ -44,14 +44,13 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
+from dataclasses import replace
 
 from .covdat import Point, _decode_fields
 
-# Verilator SystemC-runtime design units to hide from the report.
-_INTERNAL_LAST = {
-    "std", "process", "semaphore", "condition", "event",
-    "monitor", "time", "queue", "self",
-}
+# Verilator names its SystemC-runtime units in the "std" namespace
+# ("std", "std::process", "std::semaphore", ...).  Only that namespace is
+# hidden: words like "queue" or "self" are ordinary user names and must stay.
 
 
 def key_number(value) -> int:
@@ -211,25 +210,17 @@ def module_base(du: str) -> str:
 
 
 def is_internal_unit(du: str) -> bool:
-    """True for Verilator SystemC-runtime design units (``std``, ``std::process``,
-    ``std::semaphore``, and similar), which are not user modules."""
+    """True for units in the Verilator ``std`` namespace (``std``,
+    ``std::process``, ``std::semaphore``, ...), which are not user modules."""
     if not du:
         return False
-    n = du.split("#", 1)[0]
-    parts = n.split("::")
-    if "std" in parts:
-        return True
-    last = parts[-1].split(".", 1)[0].split("__", 1)[0]
-    return last in _INTERNAL_LAST
+    return du.split("#", 1)[0].split("::")[0] == "std"
 
 
 def _no_internal_marker(text: str) -> bool:
-    """True when no _INTERNAL_LAST word occurs in ``text`` at all, in which
-    case no segment of it can be an internal unit (cheap gate)."""
-    for last in _INTERNAL_LAST:
-        if last in text:
-            return False
-    return True
+    """True when ``std`` does not occur in ``text`` at all, in which case no
+    segment of it can be an internal unit (cheap gate)."""
+    return "std" not in text
 
 
 def is_internal_point(p: Point) -> bool:
@@ -279,6 +270,9 @@ def merge_parametrized_points(points) -> list:
     both the per-instance and per-design-unit views report each record
     once.  Records at different hierarchies (distinct instances of a
     module) are left apart, preserving per-instance granularity.
+
+    The input points are never modified: a merged record is a copy, so
+    building the report twice from the same list gives the same counts.
     """
     acc = {}
     order = []
@@ -289,7 +283,7 @@ def merge_parametrized_points(points) -> list:
             acc[key] = p
             order.append(key)
         else:
-            q.count += p.count
+            acc[key] = replace(q, count=q.count + p.count)
     return [acc[k] for k in order]
 
 
@@ -544,10 +538,8 @@ def cg_groups_tally(group_list) -> dict:
     weighted = 0.0
     weights = 0.0
     any_weight = False
-    scores = {}
     for g in group_list:
         gr = cg_group_tally(g)
-        scores[g.page] = gr
         hit += gr["hit"]
         total += gr["total"]
         if g.weight:
@@ -559,4 +551,4 @@ def cg_groups_tally(group_list) -> dict:
         weighted += g.weight * gr["score"]
         weights += g.weight
     score = (weighted / weights) if weights else (0.0 if any_weight else 100.0)
-    return {"hit": hit, "total": total, "score": score, "groups": scores}
+    return {"hit": hit, "total": total, "score": score}

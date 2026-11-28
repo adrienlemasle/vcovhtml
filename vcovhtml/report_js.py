@@ -33,12 +33,17 @@ JS = r"""
         count: p.count,
         covered: p.covered,
         h: p.h,
-        i: p.i !== undefined ? p.i : "",
+        i: p.i !== undefined ? p.i : (p.h || ""),
         tag: p.tag,
       };
     }
-    (DATA.rows || []).forEach(function (r) { r.points = (r.points || []).map(n); });
-    (DATA.duRows || []).forEach(function (r) { r.points = (r.points || []).map(n); });
+    var points = (DATA.points || []).map(n);
+    DATA.points = points;
+    function refs(list) {
+      return (list || []).map(function (i) { return points[i]; });
+    }
+    (DATA.rows || []).forEach(function (r) { r.points = refs(r.points); });
+    (DATA.duRows || []).forEach(function (r) { r.points = refs(r.points); });
   })();
 
   function esc(s) {
@@ -71,18 +76,12 @@ JS = r"""
   }
   function funcScore(f) { return f ? f.score : null; }
 
-  function header(title, srcHtml, center) {
+  function header(title, center) {
     var h = document.createElement("header");
     var t = document.createElement("h1");
     t.textContent = title;
     if (center) t.className = "center";
     h.appendChild(t);
-    if (srcHtml) {
-      var s = document.createElement("div");
-      s.className = "src";
-      s.innerHTML = srcHtml;
-      h.appendChild(s);
-    }
     return h;
   }
   function typeName(t) {
@@ -248,12 +247,6 @@ JS = r"""
       c += '<td class="pcell linky" data-type="func">' + cell(funcScore(r.functional)) + "</td>";
       tr.innerHTML = name + c;
       treeBody.appendChild(tr);
-      var dr = document.createElement("tr");
-      dr.className = "detail";
-      dr.style.display = "none";
-      dr.dataset.idx = "d" + i;
-      dr.innerHTML = "<td colspan='" + (2 + DATA.codeTypes.length) + "' class='detail' id='det-" + i + "'></td>";
-      treeBody.appendChild(dr);
     });
     tbl.addEventListener("click", function (e) {
       var nm = e.target.closest(".name-link");
@@ -301,12 +294,6 @@ JS = r"""
         DATA.codeTypes.map(function (tp) { return "<td class='pcell linky' data-type='" + tp + "'>" + cell(scoreOf(r.tally, tp)) + "</td>"; }).join("") +
         '<td class="pcell linky" data-type="func">' + cell(funcScore(r.functional)) + "</td>";
       body.appendChild(tr);
-      var dr = document.createElement("tr");
-      dr.className = "detail";
-      dr.style.display = "none";
-      dr.dataset.idx = "d" + i;
-      dr.innerHTML = "<td colspan='" + (2 + DATA.codeTypes.length) + "' class='detail' id='det-" + i + "'></td>";
-      body.appendChild(dr);
     });
     tbl.addEventListener("click", function (e) {
       var nm = e.target.closest(".name-link");
@@ -347,7 +334,7 @@ JS = r"""
   var instSec, duSec;
   function render() {
     app.innerHTML = "";
-    app.appendChild(header(DATA.title, DATA.srcHtml, true));
+    app.appendChild(header(DATA.title, true));
     app.appendChild(summaryCards());
     app.appendChild(controls());
     instSec = buildInstanceTree();
@@ -370,7 +357,7 @@ JS = r"""
   function renderNode(kind, i) {
     var r = kind === "inst" ? instRows[i] : duRows[i];
     app.innerHTML = "";
-    app.appendChild(header((kind === "inst" ? "Instance: " : "Design unit: ") + r.name, DATA.srcHtml));
+    app.appendChild(header((kind === "inst" ? "Instance: " : "Design unit: ") + r.name));
     app.appendChild(backBtn("#", "\u2190 Back to report"));
     var sum = document.createElement("section");
     var files = [];
@@ -510,7 +497,7 @@ JS = r"""
         var d = (cpSort.dir === "asc") ? 1 : -1;
         if (cpSort.key === "score") {
           var sa = a.score == null ? -1 : a.score, sb = b.score == null ? -1 : b.score;
-          if (sa !== sb) return (sb - sa) * d;
+          if (sa !== sb) return (sa - sb) * d;
           return a.label.localeCompare(b.label);
         }
         return a.label.localeCompare(b.label) * d;
@@ -543,7 +530,7 @@ JS = r"""
       var d = (cgSort.dir === "asc") ? 1 : -1;
       if (cgSort.key === "score") {
         var sa = a.score == null ? -1 : a.score, sb = b.score == null ? -1 : b.score;
-        if (sa !== sb) return (sb - sa) * d;
+        if (sa !== sb) return (sa - sb) * d;
         return a.group.localeCompare(b.group);
       }
       return a.group.localeCompare(b.group) * d;
@@ -788,65 +775,6 @@ JS = r"""
       body.appendChild(det);
     });
   }
-  // ---- expression coverage: group combinations into their parent expression ----
-  function exprInner(o) {
-    var a = o.indexOf("("); var b = o.lastIndexOf(")");
-    return (a >= 0 && b > a) ? o.slice(a + 1, b) : o;
-  }
-  function exprCombo(o) {
-    var res = "1";
-    if (o.indexOf(" => ") >= 0) res = o.split(" => ")[1].trim();
-    var terms = exprInner(o).split(" && ").map(function (t) { return t.trim(); });
-    var ops = []; var vals = [];
-    terms.forEach(function (t) {
-      var i = t.lastIndexOf("==");
-      if (i < 0) { ops.push(t); vals.push("?"); return; }
-      var v = t.slice(i + 2).trim();
-      var l = t.slice(0, i).trim();
-      if (l.length > 2 && /^\(.*\)$/.test(l)) {
-        // the operand is itself a wrapped comparison (Verilator nests
-        // them: "(a == b)==0"): display the inner comparison
-        l = l.slice(1, -1).trim();
-      }
-      ops.push(l); vals.push(v);
-    });
-    return { ops: ops, vals: vals, res: res };
-  }
-  function exprLabel(combos) {
-    var full = combos[0];
-    combos.forEach(function (o) {
-      if (o.split("==").length - 1 > full.split("==").length - 1) full = o;
-    });
-    var c = exprCombo(full);
-    if (c.res === "0" && c.vals.every(function (v) { return v === "0"; })) {
-      return c.ops.join(" || ");
-    }
-    return c.ops.map(function (o, i) { return c.vals[i] === "0" ? "!" + o : o; }).join(" && ");
-  }
-// Condition identity across parametrized iterations: sized or plain
-// literals in the RHS (a per-iteration constant) are replaced by ?,
-// so each parametrized variant shares one identity, while
-// signal-valued RHSes stay distinct.
-function condId(cond) {
-  var out = [];
-  cond.split("&&").forEach(function (t) {
-    var s = t.split(" ").join("").split("(").join("").split(")").join("");
-    var i = -1, op = "";
-    ["==", "!=", "<=", ">=", "<", ">"].forEach(function (o) {
-      var j = s.indexOf(o);
-      if (j >= 0 && (i < 0 || j < i)) { i = j; op = o; }
-    });
-    if (i < 0) { out.push(s); return; }
-    var lhs = s.slice(0, i), rhs = s.slice(i + op.length);
-    var rhs2 = rhs.replace(new RegExp("\\d+'s?[hHbBoOdD][0-9a-fA-FxX_]+", "g"), "?").replace(new RegExp("\\b\\d+\\b", "g"), "?");
-    out.push(lhs + op + rhs2);
-  });
-  return out.join("&&");
-}
-  // Three-level grouping: line -> expression (condition) -> iteration.
-    // Level 2 collapses all generate-for iterations of one expression
-    // (the condition is the comment minus its " => result"); level 3
-    // lists the iterations in numeric index order.
   // Three-level grouping: line -> iteration -> expression.
   // The iteration key is the decoded h (the whole begin path; '' when the
   // record is outside a begin). A leaf is the point's full comment.
@@ -1111,7 +1039,7 @@ function condId(cond) {
       var d = (togSort.dir === "asc") ? 1 : -1;
       if (togSort.key === "score") {
         var sa = a.totalBits ? 100 * a.hitBits / a.totalBits : 0, sb = b.totalBits ? 100 * b.hitBits / b.totalBits : 0;
-        if (sa !== sb) return (sb - sa) * d;
+        if (sa !== sb) return (sa - sb) * d;
         return (a.line - b.line) * d;
       }
       if (a.line !== b.line) return (a.line - b.line) * d;
@@ -1269,7 +1197,7 @@ function condId(cond) {
       var d = (s.dir === "asc") ? 1 : -1;
       if (s.key === "score") {
         var sa = a.total ? 100 * a.hit / a.total : 0, sb = b.total ? 100 * b.hit / b.total : 0;
-        if (sa !== sb) return (sb - sa) * d;
+        if (sa !== sb) return (sa - sb) * d;
         return (a.line - b.line) * d;
       }
       if (a.line !== b.line) return (a.line - b.line) * d;
@@ -1744,7 +1672,7 @@ function condId(cond) {
   function renderTypeDetail(kind, i, type) {
     var r = kind === "inst" ? instRows[i] : duRows[i];
     app.innerHTML = "";
-    app.appendChild(header((kind === "inst" ? "Instance: " : "Design unit: ") + r.name + " \u00b7 " + type, DATA.srcHtml));
+    app.appendChild(header((kind === "inst" ? "Instance: " : "Design unit: ") + r.name + " \u00b7 " + type));
     app.appendChild(backBtn("#detail/" + kind + "/" + i, "\u2190 " + r.name));
     if (type === "covergroup") {
       var fsec = document.createElement("section");
@@ -1834,8 +1762,12 @@ function condId(cond) {
       return;
     }
     app.innerHTML = "";
-    app.appendChild(header("Source: " + f.split("/").pop(),
-      "<span class='file'>" + esc(f) + "</span>"));
+    var hd = header("Source: " + f.split("/").pop());
+    var fp = document.createElement("div");
+    fp.className = "src";
+    fp.appendChild(document.createTextNode(f));
+    hd.appendChild(fp);
+    app.appendChild(hd);
     var back = document.createElement("button");
     back.className = "backbtn";
     back.innerHTML = "\u2190 Back to report";

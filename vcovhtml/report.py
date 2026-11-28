@@ -78,21 +78,6 @@ def _entry(hit: int, total: int) -> dict:
     }
 
 
-def _combine_func(entries) -> dict:
-    """Combine several functional roll-ups (sum hit/total, weighted score)."""
-    entries = [e for e in entries if e]
-    if not entries:
-        return None
-    hit = sum(e["hit"] for e in entries)
-    total = sum(e["total"] for e in entries)
-    wsum = sum(e["score"] * e["total"] for e in entries
-               if e["score"] is not None and e["total"])
-    wtot = sum(e["total"] for e in entries
-               if e["score"] is not None and e["total"])
-    score = (wsum / wtot) if wtot else None
-    return {"hit": hit, "total": total, "score": score}
-
-
 def _cg_item_json(item) -> dict:
     i = cg_item_tally(item)
     bins = [{
@@ -123,6 +108,82 @@ def _cg_group_json(g) -> dict:
         "total": gr["total"],
         "score": gr["score"],
         "items": items,
+    }
+
+
+def summarize_points(points) -> dict:
+    """Reduce points to the numbers every view reports.
+
+    Shared by the report and the CLI-only mode so both print the same
+    counts.  It collapses parametrization variants, drops runtime units and
+    returns the per-type and per-design-unit totals; building the island
+    and reading sources are the caller's job.
+    """
+    points = [p for p in merge_parametrized_points(points)
+              if not is_internal_point(p)]
+
+    groups = build_covergroups(points)
+    by_module = covergroups_by_module(groups)
+    module_func = {b: cg_groups_tally(gs) for b, gs in by_module.items()}
+    overall = cg_groups_tally(list(groups.values()))
+
+    ordered = []
+    tallies = {}
+    for p in points:
+        if p.t == "covergroup":
+            continue
+        if p.t not in ordered:
+            ordered.append(p.t)
+        h, tot = tallies.get(p.t, (0, 0))
+        tallies[p.t] = (h + (1 if p.count > 0 else 0), tot + 1)
+    code_types = [t for t in _CANON if t in ordered] + \
+                 [t for t in ordered if t not in _CANON]
+    summary_code = {t: _entry(*tallies.get(t, (0, 0))) for t in code_types}
+
+    du_map, du_ordered = build_du(points)
+    du_types = [t for t in _CANON if any(k.rsplit("#", 1)[1] == t for k in du_map)] + \
+               [t for t in du_ordered if t not in _CANON
+                and any(k.rsplit("#", 1)[1] == t for k in du_map)]
+    by_base = {}
+    for p in points:
+        if p.t == "covergroup":
+            continue
+        base = module_base(p.du_name())
+        if not base:
+            continue
+        b = by_base.setdefault(base, {"variants": [], "points": []})
+        duval = p.du_name()
+        if duval not in b["variants"]:
+            b["variants"].append(duval)
+        b["points"].append(p)
+    du_rows = []
+    du_points = []
+    for base in sorted(by_base):
+        b = by_base[base]
+        tally = {}
+        for t in du_types:
+            hv, tv = du_map.get(base + "#" + t, (0, 0))
+            if tv:
+                tally[t] = [hv, tv]
+        du_rows.append({
+            "name": base,
+            "variants": b["variants"] if len(b["variants"]) > 1 else [],
+            "tally": tally,
+            "functional": module_func.get(base),
+        })
+        du_points.append(b["points"])
+
+    return {
+        "points": points,
+        "codeTypes": code_types,
+        "summaryCode": summary_code,
+        "summaryFunctional": {"hit": overall["hit"], "total": overall["total"],
+                              "score": overall["score"]},
+        "duRows": du_rows,
+        "duPoints": du_points,
+        "byDesignUnit": bool(du_rows),
+        "nPoints": len(points),
+        "byModule": by_module,
     }
 
 
@@ -172,42 +233,63 @@ def fetch_source_lines(points, root):
 
 def build_data(points, source: str, root: str = None) -> dict:
     """Reduce parsed Points to a JSON-serializable report payload."""
-    # Collapse records reported once per parametrization of a module (a .dat
-    # merged from separately-built variants) so every view sees each record
-    # once; then drop Verilator SystemC-runtime units (std, std::process, ...)
-    # so they never appear in any view or detail page.
-    points = merge_parametrized_points(points)
-    points = [p for p in points if not is_internal_point(p)]
+    summary = summarize_points(points)
+    points = summary["points"]
+    by_module = summary["byModule"]
+    module_cg = {b: [_cg_group_json(g) for g in gs]
+                 for b, gs in by_module.items()}
 
     # -- source lines (optional): the .dat has no code; read the referenced
-    # lines from disk when they resolve under ``root`` so each row can
-    # show its source
+    # lines from disk when they resolve under root so each row can show
+    # its source
     src = fetch_source_lines(points, root) if root else {}
 
-    # -- functional coverage: attach to modules ------------------------
-    groups = build_covergroups(points)
-    by_module = covergroups_by_module(groups)
-    module_func = {b: cg_groups_tally(gs) for b, gs in by_module.items()}
-    module_cg = {b: [_cg_group_json(g) for g in gs] for b, gs in by_module.items()}
-    overall = cg_groups_tally(list(groups.values()))
+    # One flat point table; the rows and design-unit rows store indexes into
+    # it, so every record is serialized once (half the island on large dumps).
+    flat = []
+    pidx = {}
+    for p in points:
+        if p.t == "covergroup":
+            continue
+        pidx[id(p)] = len(flat)
+        flat.append(_point_json(p))
 
     # -- code coverage: per-instance hierarchy tree -------------------
-    root, ordered = build_code_tree(points)
-    code_tallies(root)
-    code_tallies_depth(root)
+    tree, _ = build_code_tree(points)
+    code_tallies(tree)
+    code_tallies_depth(tree)
+
+    # Functional coverage under a node comes from its points' modules: an
+    # instance name says nothing about the module it holds.
+    node_bases = {}
+
+    def _collect(node):
+        bases = set()
+        for p in node.points:
+            b = module_base(p.du_name())
+            if b in by_module:
+                bases.add(b)
+        for c in node.children.values():
+            bases |= _collect(c)
+        node_bases[id(node)] = bases
+        return bases
+
+    _collect(tree)
+    func_cache = {}
+
+    def _func_of(node):
+        bases = tuple(sorted(node_bases[id(node)]))
+        if not bases:
+            return None
+        if bases not in func_cache:
+            func_cache[bases] = cg_groups_tally(
+                [g for b in bases for g in by_module[b]])
+        return func_cache[bases]
+
+    def _cgs_of(node):
+        return [g for b in sorted(node_bases[id(node)]) for g in module_cg[b]]
+
     rows = []
-
-    def _bases_of(full: str):
-        return list(dict.fromkeys(s for s in full.split(".") if s in module_func))
-
-    def _func_of(full: str):
-        return _combine_func([module_func[b] for b in _bases_of(full)])
-
-    def _cgs_of(full: str):
-        out = []
-        for b in _bases_of(full):
-            out.extend(module_cg[b])
-        return out
 
     def _walk(node):
         rows.append({
@@ -215,85 +297,50 @@ def build_data(points, source: str, root: str = None) -> dict:
             "depth": node.depth,
             "collapsed": is_collapsed_hier(node.full),
             "tally": {t: list(v) for t, v in node.tally.items()},
-            "points": [_point_json(p) for p in node.points],
-            "functional": _func_of(node.full),
-            "covergroups": _cgs_of(node.full),
+            "points": [pidx[id(p)] for p in node.points],
+            "functional": _func_of(node),
+            "covergroups": _cgs_of(node),
             "hasChildren": bool(node.children),
         })
         # index-sorted, not in the .dat's emission order ([0], [10], ...)
         for c in sorted(node.children.values(), key=lambda n: iter_sort_key(n.name)):
             _walk(c)
 
-    _walk(root)
-
-    ordered_sorted = [t for t in _CANON if t in ordered] + \
-                     [t for t in ordered if t not in _CANON]
-    summary_code = {t: _entry(*root.tally.get(t, (0, 0))) for t in ordered_sorted}
+    _walk(tree)
 
     # -- code coverage: per-design-unit (module) view ------------------
-    du_map, du_ordered = build_du(points)
-    du_types = [t for t in _CANON if any(k.rsplit("#", 1)[1] == t for k in du_map)] + \
-               [t for t in du_ordered if t not in _CANON
-                and any(k.rsplit("#", 1)[1] == t for k in du_map)]
-
-    by_base = {}  # base -> {"variants": [du, ...], "points": [...]}
-    for p in points:
-        if p.t == "covergroup":
-            continue
-        base = module_base(p.du_name())
-        if not base:
-            continue
-        b = by_base.setdefault(base, {"variants": [], "points": []})
-        duval = p.du_name()
-        if duval not in b["variants"]:
-            b["variants"].append(duval)
-        b["points"].append(_point_json(p))
-    du_rows = []
-    for base in sorted(by_base):
-        b = by_base[base]
-        tally = {}
-        for t in du_types:
-            hv, tv = du_map.get(base + "#" + t, (0, 0))
-            if tv:
-                tally[t] = [hv, tv]
-        du_rows.append({
-            "name": base,
-            "variants": b["variants"] if len(b["variants"]) > 1 else [],
-            "tally": tally,
-            "points": b["points"],
-            "functional": module_func.get(base),
-            "covergroups": module_cg.get(base, []),
-        })
+    for row, pts in zip(summary["duRows"], summary["duPoints"]):
+        row["points"] = [pidx[id(p)] for p in pts]
+        row["covergroups"] = module_cg.get(row["name"], [])
 
     return {
         "version": __version__,
         "source": source,
         "title": "Coverage Report",
-        "codeTypes": ordered_sorted,
-        "duRows": du_rows,
-        "byDesignUnit": bool(du_rows),
-        "summaryCode": summary_code,
-        "summaryFunctional": _entry(overall["hit"], overall["total"]),
+        "codeTypes": summary["codeTypes"],
+        "duRows": summary["duRows"],
+        "byDesignUnit": summary["byDesignUnit"],
+        "summaryCode": summary["summaryCode"],
+        "summaryFunctional": summary["summaryFunctional"],
         "rows": rows,
+        "points": flat,
         "src": src,
-        "nPoints": len(points),
+        "nPoints": summary["nPoints"],
     }
 
 
 def render_html(data: dict) -> str:
-    payload = json.dumps(data, separators=(",", ":"))
+    # Escape the less-than sign so a source line or comment containing a
+    # closing script tag cannot close the data island early.
+    # JSON decodes the escape back to the same text at parse time.
+    payload = json.dumps(data, separators=(",", ":")).replace(chr(60), chr(92) + "u003c")
     return (
-        "<!DOCTYPE html>\n"
-        '<html lang="en">\n<head>\n'
-        '<meta charset="utf-8">\n'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        "<title>Coverage Report</title>\n"
-        "<style>\n" + CSS + "\n</style>\n"
-        "</head>\n<body>\n"
-        '<script type="application/json" id="data">\n' + payload + "\n</script>\n"
-        '<div id="app"></div>\n'
-        "<script>\n" + JS + "\n</script>\n"
-        "</body>\n</html>\n"
+        "<!DOCTYPE html>"
+        '<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<title>Coverage Report</title><style>' + CSS + "</style></head><body>"
+        '<script type="application/json" id="data">' + payload + '</script>'
+        '<div id="app"></div><script>' + JS + "</script></body></html>"
     )
 
 

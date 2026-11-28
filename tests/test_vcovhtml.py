@@ -152,26 +152,22 @@ class TestParse(unittest.TestCase):
             self.assertTrue(pt.covered())
             self.assertIn("8'sh3", pt.h)
 
-    def test_internal_unit_last_segment(self):
-        # is_internal_point flags every record whose unit path ends in a
-        # SystemC runtime word (in the unit, or in the instance path) --
-        # the guarantee a name-based parse prefilter would rely on.
-        from vcovhtml.model import _INTERNAL_LAST, is_internal_point
+    def test_internal_units(self):
+        # only the std namespace is runtime; ordinary module and instance
+        # names (queue, self, process, ...) must survive
+        from vcovhtml.model import is_internal_point
 
-        units = [
-            "dut", "dut.foo", "dut.foo.bar", "m#(8'sh3).x", "top.mod__PB1",
-        ]
-        for w in _INTERNAL_LAST:
-            units += [w, "dut." + w, "a.b." + w]
-        units += ["dut.std.mod", "a.process.b"]  # marker mid-path
-
-        for u in units:
+        internal = ["std", "std::process", "std::semaphore",
+                    "dut.std.mod", "a.b.std"]
+        for u in internal:
             pt = Point(t="line", f="a.v", l=1, page="v_line/" + u, h=u)
-            if u.rpartition(".")[2] in _INTERNAL_LAST:
-                self.assertTrue(
-                    is_internal_point(pt),
-                    "model keeps %r" % u,
-                )
+            self.assertTrue(is_internal_point(pt), "drops %r" % u)
+
+        user = ["dut", "dut.foo", "m#(8'sh3).x", "top.mod__PB1",
+                "queue", "dut.queue", "process", "dut.self", "condition"]
+        for u in user:
+            pt = Point(t="line", f="a.v", l=1, page="v_line/" + u, h=u)
+            self.assertFalse(is_internal_point(pt), "keeps %r" % u)
 
     def test_types_filter(self):
         with tempfile.TemporaryDirectory() as d:
@@ -266,6 +262,8 @@ class TestCovergroupTally(unittest.TestCase):
         self.assertAlmostEqual(gr["score"], 100.0 * 2 / 3)
         overall = cg_groups_tally(list(groups.values()))
         self.assertAlmostEqual(overall["score"], 100.0 * 2 / 3)
+        self.assertAlmostEqual(
+            build_data(pts, "t")["summaryFunctional"]["score"], 100.0 * 2 / 3)
 
     def test_noncoverable_excluded(self):
         pts = [
@@ -357,13 +355,14 @@ class TestDataAndHtml(unittest.TestCase):
         ]
         data = build_data(pts, "test.dat")
         row = [r for r in data["duRows"] if r["name"] == "m"][0]
-        hs = sorted(p["h"] for p in row["points"])
+        pts = [data["points"][i] for i in row["points"]]
+        hs = sorted(p["h"] for p in pts)
         self.assertEqual(hs, ["dut", "g[0].h[1]", "g[0].h[2]", "g[1].h[1]"])
         # the display label keeps the begin path for generated records
         # and the whole instance path for plain (old-format) records
-        i10 = sorted(p["i"] for p in row["points"] if p["l"] == 10)
+        i10 = sorted(p["i"] for p in pts if p["l"] == 10)
         self.assertEqual(i10, ["g[0].h[1]", "g[0].h[2]", "g[1].h[1]"])
-        i11 = [p["i"] for p in row["points"] if p["l"] == 11]
+        i11 = [p["i"] for p in pts if p["l"] == 11]
         self.assertEqual(i11, ["tb.dut"])
         # the tree carries one node per generated level
         self.assertEqual(len(data["rows"]), 8)  # root, tb, dut, g[0], h[1], h[2], g[1], h[1]
@@ -405,6 +404,56 @@ class TestDataAndHtml(unittest.TestCase):
             'rows[0].type !== "user"',
             html,
         )
+
+    def test_points_serialized_once(self):
+        from vcovhtml.covdat import Point
+        pts = [
+            Point(name="\x01t\x02line\x01h\x02a\x01f\x02x.v\x01l\x02%d" % i,
+                  count=1, t="line", h="a", f="x.v", l=i, s=1)
+            for i in (1, 2)
+        ]
+        data = build_data(pts, "t")
+        # each record appears once in the island; both views use indexes
+        self.assertEqual(len(data["points"]), 2)
+        self.assertEqual(data["duRows"][0]["points"], [0, 1])
+        self.assertEqual(data["rows"][-1]["points"], [0, 1])
+
+    def test_script_tag_in_source_is_escaped(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write(os.path.join(d, "x.sv"),
+                   '$display("</script><script>alert(1)</script>");\n')
+            p = os.path.join(d, "c.dat")
+            _write(p, "# SystemC::Coverage-3\n"
+                     "C '\x01t\x02line\x01f\x02x.sv\x01l\x021' 5\n")
+            pts, _ = parse_dat(p)
+            html = render_html(build_data(pts, "c.dat", d))
+            start = html.index('id="data"') + len('id="data">')
+            end = html.index("</script>", start)
+            parsed = json.loads(html[start:end])
+            self.assertEqual(
+                parsed["src"]["x.sv"]["lines"][0],
+                '$display("</script><script>alert(1)</script>");')
+            self.assertEqual(html.count("<script"), 2)
+
+    def test_functional_attached_by_design_unit(self):
+        from vcovhtml.covdat import Point
+        pts = [
+            Point(name="\x01t\x02line\x01page\x02v_line/m\x01h\x02tb.u_x"
+                       "\x01f\x02x.v\x01l\x021",
+                  count=1, t="line", page="v_line/m", h="tb.u_x",
+                  f="x.v", l=1, s=1),
+            Point(name="\x01t\x02covergroup\x01page\x02v_covergroup/m.cg"
+                       "\x01h\x02m.cg.cp.b[0]\x01B\x02b[0]"
+                       "\x01s\x021\x01w\x021\x01Gw\x021",
+                  count=1, t="covergroup", page="v_covergroup/m.cg",
+                  h="m.cg.cp.b[0]", B="b[0]", s=1, w=1, Gw=1),
+        ]
+        data = build_data(pts, "t")
+        rows = {r["name"]: r for r in data["rows"]}
+        # the instance is named u_x, not m: the score still comes from m
+        self.assertEqual(rows["design"]["functional"]["score"], 100.0)
+        self.assertEqual(rows["u_x"]["functional"]["score"], 100.0)
+        self.assertEqual(rows["u_x"]["covergroups"][0]["hit"], 1)
 
 
 class TestMergeParametrized(unittest.TestCase):
@@ -469,6 +518,22 @@ class TestMergeParametrized(unittest.TestCase):
         self.assertEqual(data["nPoints"], 1)
         self.assertEqual(data["summaryCode"]["line"]["hit"], 1)
         self.assertEqual(data["summaryCode"]["line"]["total"], 1)
+
+    def test_merge_does_not_mutate_input(self):
+        a = self._pt("v_line/m__pi1", "a", 2)
+        b = self._pt("v_line/m__pi2", "a", 3)
+        merged = merge_parametrized_points([a, b])
+        self.assertEqual((a.count, b.count), (2, 3))
+        self.assertEqual(merged[0].count, 5)
+
+    def test_build_twice_same_counts(self):
+        pts = [self._pt("v_line/m__pi1", "a", 2),
+               self._pt("v_line/m__pi2", "a", 3)]
+        one = build_data(pts, "t")
+        two = build_data(pts, "t")
+        self.assertEqual(one["points"][0]["count"], 5)
+        self.assertEqual(two["points"][0]["count"], 5)
+        self.assertEqual(one["summaryCode"], two["summaryCode"])
 
 class TestSourceLines(unittest.TestCase):
     def test_payload_and_html(self):
@@ -590,6 +655,34 @@ class TestCliSummary(unittest.TestCase):
             rc2, only = self._run([p, "-o", out, "--no-source", "--no-report"])
             self.assertEqual(rc2, 0)
             self.assertEqual(full.split("wrote")[0], only)
+
+    def _run_err(self, argv):
+        import contextlib
+        import io
+        from vcovhtml import cli
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_missing_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, _, err = self._run_err([os.path.join(d, "nope.dat")])
+            self.assertEqual(rc, 1)
+            self.assertIn("no such file", err)
+
+    def test_unknown_type(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._dat(d)
+            rc, _, err = self._run_err([p, "--no-report", "--types", "nosuch"])
+            self.assertEqual(rc, 1)
+            self.assertIn("unknown coverage type", err)
+
+    def test_inputs_deduped(self):
+        from vcovhtml.cli import _inputs
+        with tempfile.TemporaryDirectory() as d:
+            p = self._dat(d)
+            self.assertEqual(_inputs([p, p]), [p])
 
 
 if __name__ == "__main__":

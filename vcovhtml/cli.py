@@ -29,28 +29,24 @@ import webbrowser
 
 from . import __version__
 from .covdat import parse_dat
-from .model import (
-    build_covergroups,
-    build_du,
-    cg_groups_tally,
-    covergroups_by_module,
-    is_internal_point,
-    merge_parametrized_points,
-    module_base,
-)
-from .report import _CANON, _entry, build_data, write_report
+from .report import _CANON, build_data, summarize_points, write_report
 
 
 def _inputs(paths):
     files = []
+    seen = set()
     for p in paths:
         if os.path.isdir(p):
             found = sorted(glob.glob(os.path.join(p, "*.dat")))
             if not found:
                 print("warning: no *.dat in %s" % p, file=sys.stderr)
-            files.extend(found)
         else:
-            files.append(p)
+            found = [p]
+        for f in found:
+            key = os.path.realpath(f)
+            if key not in seen:
+                seen.add(key)
+                files.append(f)
     return files
 
 
@@ -140,75 +136,6 @@ def _print_du_summary(data):
         print("  ".join(c.ljust(w) for c, w in zip(row, widths)))
 
 
-def _cli_summary(points):
-    """Summary numbers without the HTML data island (for --no-report).
-
-    Uses the same building blocks as build_data -- parametrization merge,
-    internal-unit filtering, build_du and the covergroup tallies -- so the
-    printed numbers agree with the report, while the island itself (point
-    JSON, source reading, covergroup serialization) is never built.
-    """
-    pts = [p for p in merge_parametrized_points(points)
-           if not is_internal_point(p)]
-
-    ordered = []
-    for p in pts:
-        if p.t != "covergroup" and p.t not in ordered:
-            ordered.append(p.t)
-    code_types = [t for t in _CANON if t in ordered] +                  [t for t in ordered if t not in _CANON]
-
-    tals = {}
-    for p in pts:
-        if p.t == "covergroup":
-            continue
-        h, tot = tals.get(p.t, (0, 0))
-        tals[p.t] = (h + (1 if p.count > 0 else 0), tot + 1)
-    summary_code = {t: _entry(*tals.get(t, (0, 0))) for t in code_types}
-
-    groups = build_covergroups(pts)
-    by_module = covergroups_by_module(groups)
-    module_func = {b: cg_groups_tally(gs) for b, gs in by_module.items()}
-    overall = cg_groups_tally(list(groups.values()))
-
-    du_map, du_ordered = build_du(pts)
-    du_types = [t for t in _CANON if any(k.rsplit("#", 1)[1] == t for k in du_map)] +                [t for t in du_ordered if t not in _CANON
-                and any(k.rsplit("#", 1)[1] == t for k in du_map)]
-    by_base = {}
-    for p in pts:
-        if p.t == "covergroup":
-            continue
-        base = module_base(p.du_name())
-        if not base:
-            continue
-        b = by_base.setdefault(base, [])
-        duval = p.du_name()
-        if duval not in b:
-            b.append(duval)
-    du_rows = []
-    for base in sorted(by_base):
-        variants = by_base[base]
-        tally = {}
-        for t in du_types:
-            hv, tv = du_map.get(base + "#" + t, (0, 0))
-            if tv:
-                tally[t] = [hv, tv]
-        du_rows.append({
-            "name": base,
-            "variants": variants if len(variants) > 1 else [],
-            "tally": tally,
-            "functional": module_func.get(base),
-        })
-
-    return {
-        "codeTypes": code_types,
-        "summaryCode": summary_code,
-        "summaryFunctional": _entry(overall["hit"], overall["total"]),
-        "duRows": du_rows,
-        "byDesignUnit": bool(du_rows),
-        "nPoints": len(pts),
-    }
-
-
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="vcovhtml",
@@ -237,6 +164,23 @@ def main(argv=None) -> int:
     ap.add_argument("--version", action="version", version="vcovhtml " + __version__)
     args = ap.parse_args(argv)
 
+    missing = [p for p in args.input if not os.path.exists(p)]
+    if missing:
+        print("error: no such file or directory: %s" % missing[0], file=sys.stderr)
+        return 1
+    known = set(_CANON) | {"covergroup"}
+    unknown = sorted(set(args.types or []) - known)
+    if unknown:
+        print("error: unknown coverage type(s): %s" % ", ".join(unknown),
+              file=sys.stderr)
+        return 1
+    if not args.no_report:
+        out_dir = os.path.dirname(os.path.abspath(args.output))
+        if not os.path.isdir(out_dir):
+            print("error: output directory does not exist: %s" % out_dir,
+                  file=sys.stderr)
+            return 1
+
     files = _inputs(args.input)
     types = set(args.types) if args.types else None
     points, malformed = _merge(files, types)
@@ -251,7 +195,7 @@ def main(argv=None) -> int:
         if args.open:
             print("warning: --open ignored: no report is written with "
                   "--no-report", file=sys.stderr)
-        data = _cli_summary(points)
+        data = summarize_points(points)
     else:
         source = " ".join(args.input)
         root = None if args.no_source else (args.source_root or os.getcwd())

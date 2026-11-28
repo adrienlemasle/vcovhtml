@@ -39,9 +39,11 @@ tests/
 ```
 
 The data island is JSON inside `<script type="application/json" id="data">`.
-To keep it small, point records use short keys (`t`/`f`/`l`/`o`/`s`/`h`/
-`count`/`covered`) that the renderer normalizes to long names at startup —
-any new consumer of the island must apply the same mapping.
+To keep it small, point records live once in a flat `points` list with short
+keys (`t`/`f`/`l`/`o`/`s`/`h`/`i`/`count`/`covered`); `rows` and `duRows`
+hold indexes into that list. The renderer normalizes the records and resolves
+the indexes to objects at startup — any new consumer must apply the same
+mapping.
 
 ## Testing
 
@@ -49,12 +51,17 @@ any new consumer of the island must apply the same mapping.
 python3 -m unittest tests.test_vcovhtml   # stdlib only, no build step
 ```
 
-For changes to the embedded JS, two extra checks are the convention in this
-repo (no screenshots — verification is text-only):
+For changes to the embedded JS, `python3 -m unittest discover -s tests` runs
+`node --check` and `tests/js_harness.js` (pure-function tests) when Node is
+installed. Two more checks are the convention:
 
 1. extract the `<script>` body from a generated report and `node --check` it;
 2. exercise the pure functions with Node's `vm` against the data island of a
-   generated report — remember the short keys above when preparing points.
+   generated report — remember the flat `points` list when preparing points.
+
+For visual changes, also screenshot the generated report with headless Chrome
+and look at the PNG: layout and sorting regressions are not caught by the text
+checks.
 
 Committed test fixtures must stay **synthetic**; real coverage data is
 confidential and never enters the repository or its history.

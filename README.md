@@ -33,7 +33,7 @@ every node is a true instance and the per-instance roll-ups are exact.
 
 ## Install
 
-Python 3.8+, standard library only (no third-party dependencies).
+Python 3.9+, standard library only (no third-party dependencies).
 
 ```bash
 pip install -e .          # from this directory
