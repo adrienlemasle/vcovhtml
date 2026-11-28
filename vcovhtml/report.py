@@ -18,6 +18,7 @@ from .model import (
     is_collapsed_hier,
     is_internal_point,
     iter_sort_key,
+    splitHier,
     merge_parametrized_points,
     module_base,
     unescape_hier,
@@ -236,8 +237,14 @@ def build_data(points, source: str, root: str = None) -> dict:
     summary = summarize_points(points)
     points = summary["points"]
     by_module = summary["byModule"]
-    module_cg = {b: [_cg_group_json(g) for g in gs]
-                 for b, gs in by_module.items()}
+    cg_json = {}
+    module_cg = {}
+    for b, gs in by_module.items():
+        module_cg[b] = []
+        for g in gs:
+            j = _cg_group_json(g)
+            cg_json[id(g)] = j
+            module_cg[b].append(j)
 
     # -- source lines (optional): the .dat has no code; read the referenced
     # lines from disk when they resolve under root so each row can show
@@ -259,10 +266,10 @@ def build_data(points, source: str, root: str = None) -> dict:
     code_tallies(tree)
     code_tallies_depth(tree)
 
-    # Functional coverage belongs to a module instance: the deepest node that
-    # contains all of the module's points.  Its own generate blocks must not
-    # repeat the score; a module with several instances aggregates at their
-    # common parent (the data model has no per-instance covergroup path).
+    # Functional coverage normally belongs to a module instance: the deepest
+    # node that holds all of the module's points.  A covergroup declared in a
+    # generate block has its own design unit (top.g[0].cg), so it attaches to
+    # that block when the instance tree has it, else to the module instance.
     node_by_path = {}
     point_node = {}
 
@@ -285,35 +292,45 @@ def build_data(points, source: str, root: str = None) -> dict:
                 break
         return node_by_path[".".join(common)]
 
-    attached = {}
+    module_lca = {}
     for row, pts in zip(summary["duRows"], summary["duPoints"]):
         if row["name"] in by_module and pts:
-            lca = _lca([point_node[id(p)] for p in pts])
-            attached.setdefault(id(lca), set()).add(row["name"])
+            module_lca[row["name"]] = _lca([point_node[id(p)] for p in pts])
 
-    node_bases = {}
+    def _scope_node(group):
+        # the covergroup's own hierarchy minus the covergroup name segment
+        for scope in (group.hier, group.page.split("/", 1)[-1]):
+            parts = splitHier(scope) if scope else []
+            if len(parts) >= 2:
+                node = node_by_path.get(".".join(parts[:-1]))
+                if node is not None:
+                    return node
+        return None
+
+    attached = {}
+    for base, groups in by_module.items():
+        for g in groups:
+            node = _scope_node(g) or module_lca.get(base)
+            if node is not None:
+                attached.setdefault(id(node), []).append(g)
+
+    node_cgs = {}
 
     def _collect(node):
-        bases = set(attached.get(id(node), ()))
+        gs = list(attached.get(id(node), ()))
         for c in node.children.values():
-            bases |= _collect(c)
-        node_bases[id(node)] = bases
-        return bases
+            gs.extend(_collect(c))
+        node_cgs[id(node)] = gs
+        return gs
 
     _collect(tree)
-    func_cache = {}
 
     def _func_of(node):
-        bases = tuple(sorted(node_bases[id(node)]))
-        if not bases:
-            return None
-        if bases not in func_cache:
-            func_cache[bases] = cg_groups_tally(
-                [g for b in bases for g in by_module[b]])
-        return func_cache[bases]
+        gs = node_cgs[id(node)]
+        return cg_groups_tally(gs) if gs else None
 
     def _cgs_of(node):
-        return [g for b in sorted(node_bases[id(node)]) for g in module_cg[b]]
+        return [cg_json[id(g)] for g in node_cgs[id(node)]]
 
     rows = []
 

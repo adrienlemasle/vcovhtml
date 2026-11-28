@@ -461,6 +461,39 @@ class TestDataAndHtml(unittest.TestCase):
         self.assertIsNone(rows["sub"]["functional"])
         self.assertEqual(rows["u_x"]["covergroups"][0]["hit"], 1)
 
+    def test_covergroup_in_generate_block(self):
+        from vcovhtml.covdat import Point
+
+        def line(h, l):
+            return Point(
+                name="\x01t\x02line\x01page\x02v_line/top\x01h\x02" + h +
+                     "\x01f\x02x.v\x01l\x02%d" % l,
+                count=1, t="line", page="v_line/top", h=h, f="x.v", l=l, s=1)
+
+        def cg(unit, h, bin_):
+            return Point(
+                name=("\x01t\x02covergroup\x01page\x02v_covergroup/" + unit +
+                      "\x01h\x02" + h + "\x01B\x02" + bin_ +
+                      "\x01s\x021\x01w\x021\x01Gw\x021"),
+                count=1, t="covergroup", page="v_covergroup/" + unit,
+                h=h, B=bin_, s=1, w=1, Gw=1)
+
+        pts = [
+            line("top", 1),
+            line("top.g[0]", 2),
+            line("top.g[1]", 3),
+            cg("top.g[0].cg", "top.g[0].cg.cp.b0", "b0"),
+            cg("top.g[1].cg", "top.g[1].cg.cp.b0", "b0"),
+        ]
+        data = build_data(pts, "t")
+        rows = {r["name"]: r for r in data["rows"]}
+        # each generated covergroup lands on its own generate block
+        self.assertEqual(rows["g[0]"]["functional"]["score"], 100.0)
+        self.assertEqual(rows["g[1]"]["functional"]["score"], 100.0)
+        # and the module node rolls both of them up
+        self.assertEqual(rows["top"]["functional"]["hit"], 2)
+        self.assertEqual(rows["top"]["functional"]["total"], 2)
+
 
 class TestMergeParametrized(unittest.TestCase):
     def _pt(self, page, h, count, t="line", f="x.v", l=3, o="", B=""):
